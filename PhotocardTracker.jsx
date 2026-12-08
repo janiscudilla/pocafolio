@@ -69,7 +69,7 @@ const DEFAULT_CHARACTER_SERIES = ['ANITEEZ', 'MIGHTEEZ', 'Birthday Characters'];
 
 // Bump number/date/note on EVERY build so the owner can tell at a glance which version is live and
 // what changed. Rendered in the footer for the signed-in owner only (visitors never see it).
-const BUILD_INFO = { number: 10, date: 'Nov 17, 2026', note: 'Each card now saves on its own (small, fast saves); leaving mid-save is warned' };
+const BUILD_INFO = { number: 11, date: 'Dec 8, 2026', note: 'Photo lookup, card links and safer backups' };
 
 // ==== 3-tier Release taxonomy: Release Category → Collection/Line → Release/Edition ====
 // Release Category is the new top-level field. Collection/Line's *options* are scoped by which
@@ -1260,9 +1260,51 @@ function ChipMultiSelect({ label, options, selected, onToggle, initialCount = 12
   );
 }
 
-export default function PhotocardTracker({ isOwner = true } = {}) {
+// Build 11: read-only whole-card artwork comparison (not person recognition).
+function validateBackup11(data) {
+  if (!Array.isArray(data) || !data.length) throw new Error('Empty or invalid collection.');
+  const ids = new Set();
+  for (const c of data) {
+    if (!c || typeof c !== 'object' || typeof c.id !== 'string' || !c.id || ids.has(c.id) || (c.copies != null && !Array.isArray(c.copies))) throw new Error('Invalid or duplicate card ID / copies.');
+    ids.add(c.id);
+  }
+}
+function cardLink11(id) { const url = new URL(window.location.href); url.search = ''; url.hash = ''; url.searchParams.set('card', id); return url.href; }
+async function artwork11(src, crop) {
+  const im = new Image();
+  if (!src.startsWith('data:') && !src.startsWith('blob:')) im.crossOrigin = 'anonymous';
+  await new Promise((resolve,reject) => { const timer=setTimeout(()=>reject(new Error('Image timeout')),8000); im.onload=()=>{clearTimeout(timer);resolve();}; im.onerror=()=>{clearTimeout(timer);reject(new Error('Image unavailable'));}; im.src=src; });
+  const box = crop && crop.w > 0 && crop.h > 0 ? crop : defaultCropFor(im.naturalWidth, im.naturalHeight);
+  const inner = defaultCropFor(box.w, box.h);
+  const r = {x:box.x+inner.x,y:box.y+inner.y,w:inner.w,h:inner.h};
+  const canvas=document.createElement('canvas'); canvas.width=24;canvas.height=36;
+  const ctx=canvas.getContext('2d',{willReadFrequently:true});
+  ctx.drawImage(im,r.x,r.y,r.w,r.h,0,0,24,36);
+  const pixels=ctx.getImageData(0,0,24,36).data;
+  // Ignore bottom strip (seller labels / annotations) and outer border. Compare coarse RGB artwork.
+  const vec=[]; for(let y=2;y<30;y++) for(let x=1;x<23;x++){const i=(y*24+x)*4;vec.push(pixels[i],pixels[i+1],pixels[i+2]);}
+  return vec;
+}
+function artworkDistance11(a,b) { let sum=0; for(let i=0;i<a.length;i++) sum+=Math.abs(a[i]-b[i]); return sum/a.length; }
+function PhotoLookup11({cards,onClose,onOpen}) {
+  const [src,setSrc]=useState(''), [crop,setCrop]=useState(null), [member,setMember]=useState(''), [group,setGroup]=useState(''), [status,setStatus]=useState(''), [busy,setBusy]=useState(false), [message,setMessage]=useState(''), [results,setResults]=useState([]);
+  const cache=useRef(new Map()), job=useRef(0);
+  useEffect(()=>()=>{job.current++;},[]);
+  function read(file) { if(!file || !file.type.startsWith('image/')) return; const token=++job.current; setBusy(false); setResults([]); setCrop(null);setMessage(''); const r=new FileReader();r.onload=()=>{if(token===job.current)setSrc(String(r.result));};r.onerror=()=>setMessage('Could not read image.');r.readAsDataURL(file); }
+  useEffect(()=>{const paste=e=>{const f=Array.from(e.clipboardData?.files||[]).find(f=>f.type.startsWith('image/'));if(f){e.preventDefault();read(f);}};window.addEventListener('paste',paste);return()=>window.removeEventListener('paste',paste);},[]);
+  async function find(){const token=++job.current;setBusy(true);setResults([]);setMessage('Comparing artwork…');try{const q=await artwork11(src,crop);const subset=cards.filter(c=>(!group||c.group===group)&&(!member||cardMembers(c).includes(member))&&(!status||c.status===status));let skipped=0,done=0;const found=[];for(let i=0;i<subset.length;i+=12){if(token!==job.current)return;await Promise.all(subset.slice(i,i+12).map(async c=>{if(!c.frontImage){skipped++;return;}try{const key=c.id+'|'+c.frontImage+'|'+JSON.stringify(c.imageCrop);let v=cache.current.get(key);if(!v){v=await artwork11(resolveImageUrl(c.frontImage),c.imageCrop);cache.current.set(key,v);}found.push({id:c.id,d:artworkDistance11(q,v)});}catch(_){skipped++;}}));done=Math.min(i+12,subset.length);if(token===job.current)setMessage(`Compared ${done} / ${subset.length} records…`);}if(token!==job.current)return;found.sort((a,b)=>a.d-b.d);setResults(found.slice(0,12));setMessage(`${found.length} images compared; ${skipped} unavailable or missing. Candidates only — verify the exact artwork and variant. No match does not prove you do not own it.`);}catch(e){if(token===job.current)setMessage(e.message);}finally{if(token===job.current)setBusy(false);}}
+  const live=results.map(r=>({...r,card:cards.find(c=>c.id===r.id)})).filter(r=>r.card);
+  async function copy(){const data=live.map(({card:c})=>({id:c.id,member:c.member,album:c.album,category:c.category,source:c.source,versionDetail:c.versionDetail,productFormat:c.productFormat,status:c.status,recordedCopies:(c.copies||[]).length,url:cardLink11(c.id)}));try{await navigator.clipboard.writeText(JSON.stringify(data,null,2));setMessage('Candidate details copied for ChatGPT.');}catch(_){setMessage('Clipboard unavailable. Open individual results instead.');}}
+  return <div className="fixed inset-0 z-50 flex items-center justify-center p-3" style={{background:'rgba(0,0,0,.6)'}}><div role="dialog" aria-label="Find by photo" className="w-full max-w-4xl max-h-[90vh] overflow-auto rounded-xl p-4 sm:p-6" style={{background:theme.bg,color:theme.text}}><div className="flex justify-between items-center"><h2 className="pc-font-display text-2xl">Do I already have this photocard?</h2><button onClick={onClose} aria-label="Close"><X/></button></div><p className="text-sm my-2">Upload or paste a screenshot. Crop to one card at a time, then compare with your collection. Images stay in your browser.</p><input type="file" accept="image/*" onChange={e=>read(e.target.files[0])}/>{src&&<div className="my-3"><ImageCropper key={src} src={src} crop={crop} onChange={v=>{setCrop(v);job.current++;setBusy(false);setResults([]);setMessage('Crop updated. Run search again.');}}/></div>}<div className="flex flex-wrap gap-2 my-3"><select aria-label="Group" disabled={busy} value={group} onChange={e=>{setGroup(e.target.value);setResults([]);}}><option value="">All groups</option>{[...new Set(cards.map(c=>c.group).filter(Boolean))].sort().map(g=><option key={g}>{g}</option>)}</select><select aria-label="Member" disabled={busy} value={member} onChange={e=>{setMember(e.target.value);setResults([]);}}><option value="">All members</option>{[...new Set(cards.flatMap(cardMembers))].sort().map(m=><option key={m}>{m}</option>)}</select><select aria-label="Ownership status" disabled={busy} value={status} onChange={e=>{setStatus(e.target.value);setResults([]);}}><option value="">All statuses</option>{STATUSES.map(s=><option key={s.value}>{s.value}</option>)}</select><button disabled={!src||!crop||busy} onClick={find} className="px-3 py-2 rounded" style={{background:theme.accent,color:theme.bg,opacity:(!src||!crop||busy)?0.5:1}}>Find matching cards</button></div><p role="status" className="text-sm my-3">{message}</p>{live.length>0&&<button onClick={copy} className="text-sm underline mb-3">Copy candidate details for ChatGPT</button>}<div className="grid grid-cols-2 sm:grid-cols-4 gap-3">{live.map(({card:c})=><button key={c.id} onClick={()=>onOpen(c)} className="text-left rounded p-2" style={{background:theme.surface,border:`1px solid ${theme.border}`}}><div className="pc-card relative overflow-hidden rounded"><CroppedImage src={resolveImageUrl(c.frontImage)} crop={c.imageCrop}/></div><p className="font-semibold text-sm">{c.status} · {(c.copies||[]).length} recorded copies</p><p className="text-xs">{memberLabel(c)} · {c.album}</p><p className="text-xs">{c.source} · {c.category} · {toTags(c.versionDetail).join(' / ')}</p></button>)}</div></div></div>;
+}
+
+export default function PhotocardTracker({ isOwner: authorizedOwner = true } = {}) {
   const [cards, setCards] = useState([]);
   const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState(false);
+  const [findOpen, setFindOpen] = useState(false);
+  const isOwner = authorizedOwner && loaded && !loadError;
+  const deepLinkOpened = useRef(false);
   const [toast, setToast] = useState('');
   const [search, setSearch] = useState('');
   const [searchField, setSearchField] = useState('all'); // all | member | album | category | source | notes
@@ -1422,7 +1464,8 @@ export default function PhotocardTracker({ isOwner = true } = {}) {
           }
         }
       } catch (e) {
-        // no saved data yet
+        setLoadError(true);
+        setToast("Collection could not load. Reload before editing or exporting.");
       } finally {
         setLoaded(true);
       }
@@ -1478,6 +1521,7 @@ export default function PhotocardTracker({ isOwner = true } = {}) {
   // gap is what let a real save failure go completely unnoticed: the success toast fired right
   // after persist() regardless, stomping the failure message this shows).
   const persist = useCallback(async (next) => {
+    if (!loaded || loadError) { setToast("Save blocked: collection not loaded safely. Reload."); return false; }
     try {
       await window.storage.set(STORAGE_KEY, JSON.stringify(next), false);
       return true;
@@ -1498,7 +1542,7 @@ export default function PhotocardTracker({ isOwner = true } = {}) {
       setTimeout(() => setToast(''), 12000);
       return false;
     }
-  }, []);
+  }, [loaded, loadError]);
 
   // One-time migration for the new Release Category / Collection Line taxonomy: backfills those two
   // fields on existing cards from their current `album` value, using the lookup tables above. Cards
@@ -2497,13 +2541,19 @@ export default function PhotocardTracker({ isOwner = true } = {}) {
   }
 
   function exportJson() {
-    const blob = new Blob([JSON.stringify(cards, null, 2)], { type: 'application/json' });
+    try {
+      if (!loaded || loadError || !cards.length || window.storage?._pending > 0) throw new Error('Collection unavailable or save pending.');
+      const content = JSON.stringify(cards, null, 2);
+      validateBackup11(JSON.parse(content));
+      const blob = new Blob([content], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = `photocards-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    setToast(`Backup prepared: ${cards.length} records. Check your downloaded file.`);
+    } catch (err) { setToast('Backup blocked: ' + err.message); }
   }
 
   // Human-readable purchase log, distinct from the JSON backup above — one row per physical
@@ -2650,16 +2700,22 @@ export default function PhotocardTracker({ isOwner = true } = {}) {
 
   function importJson(e) {
     const file = e.target.files[0];
-    if (!file) return;
+    if (!file || !isOwner) return;
     const reader = new FileReader();
     reader.onload = async (ev) => {
       try {
         const data = JSON.parse(ev.target.result);
-        if (!Array.isArray(data)) throw new Error('bad format');
-        setCards(data);
-        const ok = await persist(data);
+        validateBackup11(data);
+        if (!loaded || loadError || window.storage?._pending > 0) throw new Error('Collection not ready.');
+        const ids = new Set(cards.map(c => c.id));
+        const additions = data.filter(c => !ids.has(c.id));
+        if (!additions.length) { setToast('No new records; existing cards preserved.'); return; }
+        if (!window.confirm(`Add ${additions.length} new records? Existing records will not be overwritten.`)) return;
+        const next = [...cards, ...additions];
+        const ok = await persist(next);
+        if (ok) setCards(next);
         if (ok) {
-          setToast(`Imported ${data.length} photocards.`);
+          setToast(`Imported ${additions.length} new photocards; existing records preserved.`);
           setTimeout(() => setToast(''), 3000);
         }
       } catch (err) {
@@ -2671,6 +2727,15 @@ export default function PhotocardTracker({ isOwner = true } = {}) {
     e.target.value = '';
   }
 
+  useEffect(() => {
+    if (!loaded || loadError || deepLinkOpened.current) return;
+    deepLinkOpened.current = true;
+    const id = new URLSearchParams(window.location.search).get('card');
+    if (!id) return;
+    const found = cards.find(c => String(c.id) === id);
+    if (found) { setSelectedCard(found); setDetailSide('front'); }
+    else setToast('Card link not found in this collection.');
+  }, [loaded, loadError, cards]);
   function clearFilters() {
     clearFiltersOnly();
     setSearch('');
@@ -2944,6 +3009,7 @@ export default function PhotocardTracker({ isOwner = true } = {}) {
                 Stats
               </button>
             )}
+            <button type="button" onClick={() => setFindOpen(true)} disabled={!loaded || loadError} className="pc-label text-[11px] font-semibold">Find by photo</button>
           </nav>
           <div className="relative flex-1 min-w-[160px] flex items-center gap-2" style={{ borderBottom: `1px solid ${theme.border}`, paddingBottom: 5 }}>
             <Search size={12} style={{ color: theme.muted }} className="shrink-0" />
@@ -3129,7 +3195,7 @@ export default function PhotocardTracker({ isOwner = true } = {}) {
           </div>
         </div>
 
-        {!loaded ? (
+        {loadError ? (<div role="alert" className="py-12 text-center">Collection failed to load. Reload before making changes.</div>) : !loaded ? (
           <div className="text-sm py-12 text-center" style={{ color: theme.muted }}>Loading your collection...</div>
         ) : filtered.length === 0 ? (
           <div className="text-center py-16 rounded-xl px-6" style={{ background: theme.surface, border: `1px dashed ${theme.border}` }}>
@@ -3212,7 +3278,7 @@ export default function PhotocardTracker({ isOwner = true } = {}) {
         )}
 
         <div className="flex items-center justify-center gap-4 mt-8 pt-4 flex-wrap" style={{ borderTop: `1px solid ${theme.border}` }}>
-          <button onClick={exportJson} className="flex items-center gap-1.5 text-xs" style={{ color: theme.muted }}><Download size={13} /> Export backup</button>
+          <button disabled={!loaded || loadError || !cards.length} onClick={exportJson} className="flex items-center gap-1.5 text-xs" style={{ color: theme.muted }}><Download size={13} /> Export backup</button>
           <button onClick={exportPurchaseLogCsv} className="flex items-center gap-1.5 text-xs" style={{ color: theme.muted }}><Download size={13} /> Export purchases (CSV)</button>
           {isOwner && (
             <label className="flex items-center gap-1.5 text-xs cursor-pointer" style={{ color: theme.muted }}>
@@ -3740,6 +3806,7 @@ export default function PhotocardTracker({ isOwner = true } = {}) {
         </div>
       )}
 
+      {findOpen && <PhotoLookup11 cards={cards} onClose={() => setFindOpen(false)} onOpen={c => { setFindOpen(false); setSelectedCard(c); setDetailSide('front'); }} />}
       {selectedCard && (!modalMode || peekMode) && (() => {
         const peek = peekMode;
         const badge = cardBadge(selectedCard);
@@ -3754,6 +3821,7 @@ export default function PhotocardTracker({ isOwner = true } = {}) {
               <button onClick={() => setSelectedCard(null)} className="absolute top-3 right-3 z-10 w-7 h-7 flex items-center justify-center" style={{ background: 'rgba(0,0,0,0.35)', borderRadius: 4 }}>
                 <X size={16} color="#fff" />
               </button>
+              <button className="absolute top-3 right-12 z-10 text-xs px-2 py-1 rounded" style={{background: theme.surface, color: theme.text}} onClick={async () => { try { await navigator.clipboard.writeText(cardLink11(selectedCard.id)); setToast('Card link copied.'); } catch (_) { window.prompt('Copy card link', cardLink11(selectedCard.id)); } }}>Copy link</button>
               {/* Photo — pinned; the info column scrolls independently. Left column on md+, top on mobile.
                   No md:self-start here on purpose: the plum background needs to stretch to match
                   whichever side is taller, so a card with lots of filled-in fields doesn't leave a
